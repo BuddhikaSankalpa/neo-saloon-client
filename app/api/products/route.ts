@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isPrivileged } from "@/utils/authentication";
-import ProductCreationRequestSchema, { MediaArraySchema } from "@/types/dto/ProductCreationRequest";
+import ProductCreationRequestSchema from "@/types/dto/ProductCreationRequest";
 import z from "zod";
 import prisma from "@/lib/prisma";
 import getPaginationInfo from "@/utils/pageInfoRetrieval";
 import { ProductStatus } from "@/app/generated/prisma/enums";
+import { Prisma } from "@/app/generated/prisma/client";
 import ProductUpdateRequestSchema from "@/types/dto/ProductUpdateRequest";
 
 
@@ -266,53 +267,21 @@ export async function PUT(request : NextRequest){
         }
 
         if(existingProduct.status == ProductStatus.DELETED){
-            return NextResponse.json({message : "Product not found"} , {status : 400})
+            return NextResponse.json({message : "Product not found"} , {status : 404})
         }
 
-        await prisma.product.update(
-            {
-                where : {
-                    id : id
-                },
-                data : {
-                    sku : parsedBody.sku || existingProduct.sku,
-                    name : parsedBody.name || existingProduct.name,
-                    altNames : parsedBody.altNames || existingProduct.altNames,
-                    description : parsedBody.description || existingProduct.description,
-                    stock : parsedBody.stock || existingProduct.stock,
-                    status : parsedBody.status || existingProduct.status,
-                    price : parsedBody.price || existingProduct.price,
-                    compareAt : parsedBody.compareAt || existingProduct.compareAt,
-                    brand : parsedBody.brand || existingProduct.brand,
-                    model : parsedBody.model || existingProduct.model
-                }
-            }
-        )
-
-        
-
-        if(parsedBody.media != null && parsedBody.media.length > 0){
-
-            const parsedMediaArray = MediaArraySchema.parse(parsedBody.media)
-            
-            await prisma.media.deleteMany({
-                where : {
-                    productId : id
-                }
-            })
-
-            await prisma.product.update({
-                where : {
-                    id : id
-                },
-                data : {
-                    media : {
-                        create : parsedMediaArray
-                    }
-                }
-            })
-
-        }
+        // Undefined fields are left untouched. Nested media replacement is atomic,
+        // including an empty array, and null explicitly clears nullable columns.
+        const { media, ...details } = parsedBody;
+        await prisma.product.update({
+            where: { id },
+            data: {
+                ...details,
+                ...(media !== undefined ? {
+                    media: { deleteMany: {}, create: media },
+                } : {}),
+            },
+        });
 
         return NextResponse.json(
             {
@@ -329,11 +298,24 @@ export async function PUT(request : NextRequest){
             return NextResponse.json(
                 {
                     message : error.issues[0]?.message ?? "Invalid input",
+                    issues: error.issues,
                 },
                 {
                     status : 400
                 }
             )
+        }
+
+        if (error instanceof SyntaxError) {
+            return NextResponse.json({ message: "Invalid JSON request" }, { status: 400 });
+        }
+        if (error instanceof Prisma.PrismaClientKnownRequestError) {
+            if (error.code === "P2002") {
+                return NextResponse.json({ message: "A product with this SKU already exists", issues: [{ path: ["sku"], message: "This SKU is already in use" }] }, { status: 409 });
+            }
+            if (error.code === "P2025") {
+                return NextResponse.json({ message: "Product not found" }, { status: 404 });
+            }
         }
 
         console.error(error)

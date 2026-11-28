@@ -2,6 +2,14 @@ import prisma from "@/lib/prisma";
 import { compare } from "bcryptjs";
 import { NextRequest, NextResponse } from "next/server";
 import * as jose from "jose";
+import { getUser } from "@/utils/authentication";
+
+export async function GET(request: NextRequest) {
+    const user = await getUser(request);
+    return NextResponse.json({ privileges: user?.privileges ?? [] }, {
+        headers: { "Cache-Control": "no-store" },
+    });
+}
 
 
 //LOGIN USERS ----------------------------------------------------------------------
