@@ -12,32 +12,57 @@ datasource db {
   provider = "postgresql"
 }
 
+// USER MODEL -----------------------------------------------------------------------------------
 
 model User {
-  id String @id @default(uuid())
-  email String @unique
-  phone String? @unique
-  firstName String
-  lastName String
-  password String
-  role String @default("CUSTOMER")
-  status String @default("ACTIVE") // ACTIVE, BANNED, SUSPENDED
-  createdAt DateTime @default(now())
-  lastLogin DateTime?
-  privileges String[] @default([])//  "users:add",  "users:edit",  "users.read"
-  profileImage String @default("/images/default-profile.png")
-  orders Order[]
-  paymentsMade Payment[] @relation("PaymentPaidBy")
-  paymentsReviewed Payment[] @relation("PaymentReviewedBy")
-  appointmentsPlaced Appointment[] @relation("AppointmentPlacedBy")
-  appointmentsAssigned Appointment[] @relation("AppointmentAssignedTo")
-  appointmentsDone Appointment[] @relation("AppointmentDoneBy")
+  id                    String               @id @default(uuid())
+  email                 String               @unique
+  phone                 String?              @unique
+  firstName             String
+  lastName              String
+  password              String
+  role                  String               @default("CUSTOMER")
+  status                String               @default("ACTIVE") // ACTIVE, BANNED, SUSPENDED
+  createdAt             DateTime             @default(now())
+  lastLogin             DateTime?
+  privileges            String[]             @default([]) // ["users:add", "users:edit", "users:read"]
+  profileImage          String               @default("/images/default-profile.png")
+  customerAppointments  Appointment[]        @relation("AppointmentCustomer")
+  assignedAppointments  Appointment[]        @relation("AppointmentStaff")
+  staffServices         StaffService[]
+  schedule              Schedule?
+  timeOff               StaffTimeOff[]
+  consultations         ConsultationRecord[] @relation("ConsultationCustomer")
+  recordedConsultations ConsultationRecord[] @relation("ConsultationRecorder")
+  appointmentHistory    AppointmentHistory[]
+  orders                Order[]
+  paymentsMade          Payment[]            @relation("PaymentPaidBy")
+  paymentsReviewed      Payment[]            @relation("PaymentReviewedBy")
+  approvedLeaves        Leave[]              @relation("LeaveApprovedBy")
+  leaves                Leave[]              @relation("LeaveUser")
+  emailOTP              emailOTP[]
+  cart                  Cart?
+}
+//gender, emailVerified, phoneVerified
 
-  approvedLeaves Leave[] @relation("LeaveApprovedBy")
-  leaves Leave[] @relation("LeaveUser")
-  emailOTP emailOTP[]
-  cart Cart?
-} //gender, emailVerified, phoneVerified
+// PRODUCT MODEL -----------------------------------------------------------------------------------
+
+model Product {
+  id          String        @id @default(uuid())
+  sku         String        @unique
+  name        String
+  altNames    String[]      @default([])
+  description String
+  stock       Int           @default(0)
+  // status String @default("ACTIVE") // ACTIVE, INACTIVE, DISCONTINUED
+  status      ProductStatus @default(ACTIVE)
+  price       Float
+  compareAt   Float?
+  brand       String?
+  model       String?
+  media       Media[]
+  orderItems  OrderItem[]
+}
 
 enum ProductStatus {
   ACTIVE
@@ -45,39 +70,201 @@ enum ProductStatus {
   DELETED
 }
 
-model Product{
-  id String @id @default(uuid())
-  sku String @unique
-  name String
-  altNames String[] @default([])
-  description String
-  stock Int @default(0)
-  // status String @default("ACTIVE") // ACTIVE, INACTIVE, DISCONTINUED
-  status ProductStatus @default(ACTIVE)
-  price Float
-  compareAt Float?
-  brand String?
-  model String?
-  media Media[]
-  orderItems OrderItem[]
-}
-
 enum MediaType {
   IMAGE
   VIDEO
+  PDF
 }
 
-model Media{
-  id String @id @default(uuid())
-  url String 
-  type MediaType
-  productId String?
-  product Product? @relation(fields : [productId], references: [id])
-  serviceId String?
-  service Service? @relation(fields : [serviceId], references: [id])
-  variantId String?
-  variant Variant? @relation(fields : [variantId], references: [id])
+// Existing media URLs remain URLs; uploaded Supabase object keys opt in explicitly.
+enum MediaLocation {
+  URL
+  SUPABASE
+}
 
+model Media {
+  id        String          @id @default(uuid())
+  url       String
+  type      MediaType
+  position  Int             @default(0)
+  location  MediaLocation   @default(URL)
+  productId String?
+  product   Product?        @relation(fields: [productId], references: [id], onDelete: Restrict)
+  serviceId String?
+  service   Service?        @relation(fields: [serviceId], references: [id])
+  variantId String?
+  variant   ServiceVariant? @relation(fields: [variantId], references: [id])
+}
+
+enum ServiceStatus {
+  ACTIVE
+  INACTIVE
+  ARCHIVED
+}
+
+enum AppointmentStatus {
+  BOOKED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+model Service {
+  id                     String                  @id @default(uuid())
+  name                   String
+  description            String                  @default("")
+  durationMinutes        Int
+  feeMinor               Int
+  currency               String                  @default("LKR")
+  status                 ServiceStatus           @default(ACTIVE)
+  listed                 Boolean                 @default(true)
+  requiresConsultation   Boolean                 @default(false)
+  createdAt              DateTime                @default(now())
+  updatedAt              DateTime                @updatedAt
+  variants               ServiceVariant[]
+  staff                  StaffService[]
+  appointmentServices    AppointmentService[]
+  consultationClearances ConsultationClearance[]
+  categories             ServiceCategory[]       @default([])
+  media                  Media[]
+}
+
+model ServiceVariant {
+  id                  String               @id @default(uuid())
+  serviceId           String
+  service             Service              @relation(fields: [serviceId], references: [id], onDelete: Restrict)
+  name                String
+  description         String               @default("")
+  active              Boolean              @default(true)
+  media               Media[]
+  appointmentServices AppointmentService[]
+
+  @@unique([serviceId, name])
+}
+
+model StaffService {
+  staffId   String
+  serviceId String
+  staff     User    @relation(fields: [staffId], references: [id], onDelete: Restrict)
+  service   Service @relation(fields: [serviceId], references: [id], onDelete: Restrict)
+
+  @@id([staffId, serviceId])
+}
+
+// key is "business" or the staff user ID. Missing schedules are closed.
+model Schedule {
+  key        String   @id
+  staffId    String?  @unique
+  staff      User?    @relation(fields: [staffId], references: [id], onDelete: Restrict)
+  weekly     Json
+  exceptions Json
+  updatedAt  DateTime @updatedAt
+}
+
+model StaffTimeOff {
+  id       String   @id @default(uuid())
+  staffId  String
+  staff    User     @relation(fields: [staffId], references: [id], onDelete: Restrict)
+  startsAt DateTime @db.Timestamptz(3)
+  endsAt   DateTime @db.Timestamptz(3)
+  reason   String
+
+  @@index([staffId, startsAt, endsAt])
+}
+
+model ConsultationRecord {
+  id                  String                  @id @default(uuid())
+  customerId          String
+  customer            User                    @relation("ConsultationCustomer", fields: [customerId], references: [id], onDelete: Restrict)
+  recordedById        String
+  recordedBy          User                    @relation("ConsultationRecorder", fields: [recordedById], references: [id], onDelete: Restrict)
+  completedAt         DateTime                @db.Timestamptz(3)
+  validUntil          DateTime                @db.Timestamptz(3)
+  approved            Boolean
+  notes               String                  @default("")
+  createdAt           DateTime                @default(now())
+  clearances          ConsultationClearance[]
+  appointmentServices AppointmentService[]
+
+  @@index([customerId, completedAt])
+}
+
+model ConsultationClearance {
+  consultationId String
+  serviceId      String
+  consultation   ConsultationRecord @relation(fields: [consultationId], references: [id], onDelete: Restrict)
+  service        Service            @relation(fields: [serviceId], references: [id], onDelete: Restrict)
+
+  @@id([consultationId, serviceId])
+}
+
+model Appointment {
+  id                          String                       @id @default(uuid())
+  customerId                  String
+  customer                    User                         @relation("AppointmentCustomer", fields: [customerId], references: [id], onDelete: Restrict)
+  staffId                     String
+  staff                       User                         @relation("AppointmentStaff", fields: [staffId], references: [id], onDelete: Restrict)
+  preferredStaffId            String?
+  startsAt                    DateTime                     @db.Timestamptz(3)
+  endsAt                      DateTime                     @db.Timestamptz(3)
+  reservedUntil               DateTime                     @db.Timestamptz(3)
+  bufferMinutes               Int                          @default(0)
+  status                      AppointmentStatus            @default(BOOKED)
+  actualStartedAt             DateTime?                    @db.Timestamptz(3)
+  actualEndedAt               DateTime?                    @db.Timestamptz(3)
+  cancellationReason          String?
+  customerNotes               String                       @default("")
+  version                     Int                          @default(1)
+  idempotencyKey              String
+  requestHash                 String
+  createdAt                   DateTime                     @default(now())
+  updatedAt                   DateTime                     @updatedAt
+  services                    AppointmentService[]
+  history                     AppointmentHistory[]
+  paymentId                   String?                      @unique
+  payment                     Payment?
+  appointmentTotalAdjustments AppointmentTotalAdjustment[]
+
+  @@unique([customerId, idempotencyKey])
+  @@index([staffId, startsAt, reservedUntil])
+  @@index([customerId, startsAt, reservedUntil])
+  @@index([createdAt, id])
+}
+
+model AppointmentService {
+  id              String              @id @default(uuid())
+  appointmentId   String
+  appointment     Appointment         @relation(fields: [appointmentId], references: [id], onDelete: Restrict)
+  serviceId       String
+  service         Service             @relation(fields: [serviceId], references: [id], onDelete: Restrict)
+  variantId       String?
+  variant         ServiceVariant?     @relation(fields: [variantId], references: [id], onDelete: Restrict)
+  consultationId  String?
+  consultation    ConsultationRecord? @relation(fields: [consultationId], references: [id], onDelete: Restrict)
+  position        Int
+  name            String
+  variantName     String?
+  durationMinutes Int
+  feeMinor        Int
+  currency        String
+
+  @@unique([appointmentId, position])
+  @@index([serviceId, appointmentId])
+}
+
+model AppointmentHistory {
+  id            String      @id @default(uuid())
+  appointmentId String
+  appointment   Appointment @relation(fields: [appointmentId], references: [id], onDelete: Restrict)
+  actorId       String
+  actor         User        @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  action        String
+  reason        String?
+  before        Json?
+  after         Json
+  createdAt     DateTime    @default(now())
+
+  @@index([appointmentId, createdAt])
 }
 
 enum OrderDeliveryStatus {
@@ -87,46 +274,6 @@ enum OrderDeliveryStatus {
   RETURNED
 }
 
-model Order{
-  id Int @id @default(autoincrement())
-  date DateTime @default(now())
-  deliveredStatus OrderDeliveryStatus @default(PENDING)
-  placedByUserId String
-  placedBy User @relation(fields: [placedByUserId], references: [id])
-  payment Payment?
-  totalAmount Decimal//Derived Attribute
-
-  orderItems OrderItem[]
-  notes String?
-
-  orderTotalAdjustments OrderTotalAdjustment[]
-}
-
-model OrderItem{
-  id String @id @default(uuid())
-  orderId Int
-  productId String
-  name String
-  price Decimal
-  compareAt Decimal?
-  quantity Int
-  
-  order Order @relation(fields: [orderId], references: [id])
-  product Product @relation(fields: [productId], references: [id])
-}
-
-model OrderTotalAdjustment{
-
-  id String @id @default(uuid())
-  orderId Int
-  description String
-  amount Decimal
-
-  order Order @relation(fields: [orderId], references: [id])
-}
-
-
-
 enum PaymentStatus {
   PENDING
   COMPLETED
@@ -134,38 +281,14 @@ enum PaymentStatus {
   REFUNDED
 }
 
-enum PaymentMethod{
+enum PaymentMethod {
   CARD
   BANK_TRANSFER
   CASH_ON_DELIVERY
   CASH
 }
 
-model Payment{
-
-  id String @id @default(uuid())
-  number Int @unique @default(autoincrement())
-  amount Decimal
-  orderId Int? @unique
-  appointmentId Int? @unique
-  reference String? @unique @default(uuid())
-  
-  status PaymentStatus @default(PENDING)
-  paidByUserId String?
-  reviewedByUserId String?
-
-  method PaymentMethod @default(CARD)
-  fee Decimal @default(0.00)
-  createdAt DateTime @default(now())
-  receivedAt DateTime?
-
-  order Order? @relation(fields: [orderId], references: [id])
-  paidBy User? @relation("PaymentPaidBy", fields: [paidByUserId], references: [id])
-  reviewedBy User? @relation("PaymentReviewedBy", fields: [reviewedByUserId], references: [id])
-  appointment Appointment? @relation(fields: [appointmentId], references: [id])
-}
-
-enum ServiceCategory{
+enum ServiceCategory {
   HAIR
   NAILS
   SKIN
@@ -175,165 +298,137 @@ enum ServiceCategory{
   WEDDING
 }
 
-enum ServiceStatus{
-  ACTIVE
-  INACTIVE
-  DISCONTINUED
-}
-model Service{
-  id String @id @default(uuid())
-  name String
-  description String
-  price Decimal
-  estimatedTimeInMinutes Int
-  categories ServiceCategory[]
-  status ServiceStatus @default(ACTIVE)
-  variants Variant[]
-  priorConsultationRequired Boolean @default(false)
-  media Media[]
-}
-
-model Variant{
-  id String @id @default(uuid())
-  name String
-  priorConsultationRequired Boolean @default(false)
-  media Media[]
-  price Decimal
-  serviceId String
-  service Service @relation(fields: [serviceId], references: [id])
-}
-
-enum AppointmentStatus{
-  PENDING
-  CANCELLED
-  COMPLETED
-  NO_SHOW
-}
-
-model Appointment{
-  
-  id Int @id @default(autoincrement())
-  placedOn DateTime @default(now())
-  status AppointmentStatus @default(PENDING)
-
-  paymentId String? @unique
-
-  placedByUserId String
-  assignedToUserId String
-  doneByUserId String?
-
-  startTime DateTime
-  endTime DateTime
-  totalAmount Decimal
-  notes String?
-  
-  payment Payment?
-  appointmentTotalAdjustments AppointmentTotalAdjustment[]
-
-  placedBy User @relation("AppointmentPlacedBy", fields: [placedByUserId], references: [id])
-  assignedTo User @relation("AppointmentAssignedTo", fields: [assignedToUserId], references: [id])
-  doneBy User? @relation("AppointmentDoneBy", fields: [doneByUserId], references: [id])
-  appointmentServices AppointmentService[]
-
-}
-
-model AppointmentTotalAdjustment{
-
-  id String @id @default(uuid())
-  appointmentId Int
-  description String
-
-
-  appointment Appointment @relation(fields: [appointmentId], references: [id])
-  
-
-}
-
-
-
-
-model AppointmentService{
-
-  id String @id @default(uuid())
-  appointmentId Int
-  serviceId String
-
-  price Decimal
-  name String
-
-  appointment Appointment @relation(fields: [appointmentId], references: [id])
-}
-
-enum LeaveStatus{
+enum LeaveStatus {
   PENDING
   APPROVED
   REJECTED
   CANCELLED
 }
-model Leave{
 
-  id String @id @default(uuid())
-  userId String
-  approverId String?
-  startDate DateTime
-  endDate DateTime
-  reason String
-  leaveStatus LeaveStatus @default(PENDING)
-
-  approver User? @relation("LeaveApprovedBy", fields: [approverId], references: [id])
-  user User @relation("LeaveUser",fields: [userId], references: [id])
-  
-}
-
-model Holiday{
-
-  id String @id @default(uuid())
-  name String
-  date DateTime
-
-}
-
-enum OTPType{
+enum OTPType {
   FORGET_PASSWORD
   EMAIL_VERIFICATION
   ORDER_CONFIRMATION
 }
-model emailOTP{
 
-  id String @id @default(uuid())
-  userId String
-  email String
-  otp String
-  isUsed Boolean @default(false)
-  expiresAt DateTime
-  type OTPType
-  user User @relation(fields: [userId], references: [id])
+model Order {
+  id              Int                 @id @default(autoincrement())
+  date            DateTime            @default(now())
+  deliveredStatus OrderDeliveryStatus @default(PENDING)
+  placedByUserId  String
+  placedBy        User                @relation(fields: [placedByUserId], references: [id])
+  payment         Payment?
+  totalAmount     Decimal //Derived Attribute
 
+  orderItems OrderItem[]
+  notes      String?
+
+  orderTotalAdjustments OrderTotalAdjustment[]
 }
 
+model OrderItem {
+  id        String   @id @default(uuid())
+  orderId   Int
+  productId String
+  name      String
+  price     Decimal
+  compareAt Decimal?
+  quantity  Int
 
-model Cart{
+  order   Order   @relation(fields: [orderId], references: [id])
+  product Product @relation(fields: [productId], references: [id])
+}
+
+model OrderTotalAdjustment {
+  id          String  @id @default(uuid())
+  orderId     Int
+  description String
+  amount      Decimal
+
+  order Order @relation(fields: [orderId], references: [id])
+}
+
+model Payment {
+  id            String  @id @default(uuid())
+  number        Int     @unique @default(autoincrement())
+  amount        Decimal
+  orderId       Int?    @unique
+  appointmentId String? @unique
+  reference     String? @unique @default(uuid())
+
+  status           PaymentStatus @default(PENDING)
+  paidByUserId     String?
+  reviewedByUserId String?
+
+  method     PaymentMethod @default(CARD)
+  fee        Decimal       @default(0.00)
+  createdAt  DateTime      @default(now())
+  receivedAt DateTime?
+
+  order       Order?       @relation(fields: [orderId], references: [id])
+  paidBy      User?        @relation("PaymentPaidBy", fields: [paidByUserId], references: [id])
+  reviewedBy  User?        @relation("PaymentReviewedBy", fields: [reviewedByUserId], references: [id])
+  appointment Appointment? @relation(fields: [appointmentId], references: [id])
+}
+
+model AppointmentTotalAdjustment {
+  id            String @id @default(uuid())
+  appointmentId String
+  description   String
+
+  appointment Appointment @relation(fields: [appointmentId], references: [id])
+}
+
+model Leave {
+  id          String      @id @default(uuid())
+  userId      String
+  approverId  String?
+  startDate   DateTime
+  endDate     DateTime
+  reason      String
+  leaveStatus LeaveStatus @default(PENDING)
+
+  approver User? @relation("LeaveApprovedBy", fields: [approverId], references: [id])
+  user     User  @relation("LeaveUser", fields: [userId], references: [id])
+}
+
+model Holiday {
+  id   String   @id @default(uuid())
+  name String
+  date DateTime
+}
+
+model emailOTP {
+  id        String   @id @default(uuid())
+  userId    String
+  email     String
+  otp       String
+  isUsed    Boolean  @default(false)
+  expiresAt DateTime
+  type      OTPType
+  user      User     @relation(fields: [userId], references: [id])
+}
+
+model Cart {
   id String @id @default(uuid())
-  
+
   userId String? @unique
 
-  user User? @relation(fields: [userId], references: [id]) 
+  user User? @relation(fields: [userId], references: [id])
 
-  lastUpdated DateTime @updatedAt
-  cartItems CartItem[]
-  notes String?
-
+  lastUpdated DateTime   @updatedAt
+  cartItems   CartItem[]
+  notes       String?
 }
 
-model CartItem{
-  id String @id @default(uuid())
-  cartId String
+model CartItem {
+  id        String   @id @default(uuid())
+  cartId    String
   productId String
-  name String
-  price Decimal
+  name      String
+  price     Decimal
   compareAt Decimal?
-  quantity Int
-  
+  quantity  Int
+
   cart Cart @relation(fields: [cartId], references: [id])
-  
 }

@@ -6,6 +6,7 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "../app/generated/prisma/client";
 import { NextRequest } from "next/server";
 import { SignJWT } from "jose";
+import { applyMigrations } from "./helpers/migrations";
 import { productChanges, productForm, type Product } from "../../neo-saloon-admin/lib/product-edit";
 
 test("product form preserves untouched values and sends explicit clears", () => {
@@ -28,14 +29,8 @@ test("product update authorization, validation, atomic media and persistence", {
     const client = new PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:postgres@${server.getServerConn()}/postgres`, max: 1 }) });
     (globalThis as unknown as { prisma: PrismaClient }).prisma = client;
     t.after(async () => { await client.$disconnect(); await server.stop(); await db.close(); });
-    await db.exec(`
-      CREATE TYPE "ProductStatus" AS ENUM ('ACTIVE', 'INACTIVE', 'DELETED');
-      CREATE TYPE "MediaType" AS ENUM ('IMAGE', 'VIDEO');
-      CREATE TABLE "User" ("id" TEXT PRIMARY KEY, "email" TEXT UNIQUE NOT NULL, "firstName" TEXT NOT NULL, "lastName" TEXT NOT NULL, "password" TEXT NOT NULL, "role" TEXT NOT NULL DEFAULT 'CUSTOMER', "status" TEXT NOT NULL DEFAULT 'ACTIVE', "privileges" TEXT[] DEFAULT '{}', "profileImage" TEXT NOT NULL DEFAULT '/images/default-profile.png', "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "lastLogin" TIMESTAMP, "phone" TEXT);
-      CREATE TABLE "Product" ("id" TEXT PRIMARY KEY, "sku" TEXT UNIQUE NOT NULL, "name" TEXT NOT NULL, "altNames" TEXT[] DEFAULT '{}', "description" TEXT NOT NULL, "stock" INTEGER NOT NULL DEFAULT 0, "status" "ProductStatus" NOT NULL DEFAULT 'ACTIVE', "price" DOUBLE PRECISION NOT NULL, "compareAt" DOUBLE PRECISION, "brand" TEXT, "model" TEXT);
-      CREATE TABLE "Media" ("id" TEXT PRIMARY KEY, "url" TEXT NOT NULL, "type" "MediaType" NOT NULL, "productId" TEXT NOT NULL REFERENCES "Product"("id"));
-    `);
-    const { PUT, GET, DELETE } = await import("../app/api/products/route");
+    await applyMigrations(db);
+    const { POST, PUT, GET, DELETE } = await import("../app/api/products/route");
     const { GET: permissions } = await import("../app/api/auth/route");
     const makeUser = (role: string, privileges: string[]) => client.user.create({ data: { email: `${role}@example.com`, firstName: "Test", lastName: "User", password: "unused", role, privileges } });
     const editor = await makeUser("CUSTOMER", ["products:edit", "products:read"]);
@@ -99,6 +94,89 @@ test("product update authorization, validation, atomic media and persistence", {
         assert.equal(after.products.some((item: {id: string}) => item.id === target.id), false);
         await client.user.update({where: {id: editor.id}, data: {privileges: []}});
         assert.equal((await DELETE(await request(editor, undefined, target.id, "DELETE"))).status, 403);
+    });
+
+    await t.test("create with Supabase images and videos, preserve links and roll back failed saves", async t => {
+        process.env.NEXT_PUBLIC_SUPABASE_URL = "https://example.invalid";
+        process.env.SUPABASE_SECRET_KEY = "test-only";
+        const { supabase } = await import("../utils/fileHandling");
+        t.after(async () => {
+            await client.user.update({ where: { id: editor.id }, data: { privileges: [] } });
+        });
+        const keys = new Set<string>();
+        t.mock.method(supabase.storage, "from", () => ({
+            createSignedUrl: async (key: string) => ({
+                data: { signedUrl: "https://example.invalid/" + key }, error: keys.has(key) ? null : new Error(),
+            }),
+            upload: async (key: string) => {
+                if (key.endsWith("fail.mp4")) return { error: new Error("upload failed") };
+                keys.add(key);
+                return { error: null };
+            },
+            remove: async (paths: string[]) => {
+                paths.forEach(path => keys.delete(path));
+                return { error: null };
+            },
+        }));
+        await client.user.update({ where: { id: editor.id }, data: { privileges: ["products:add", "products:edit", "products:read"] } });
+        async function create(sku: string, video = "demo.mp4", type = "video/mp4") {
+            const form = new FormData();
+            form.append("product", JSON.stringify({sku, name: "Cream", price: 5, stock: 2, description: "", media: []}));
+            form.append("files", new File(["image"], "cream.jpg", { type: "image/jpeg" }));
+            form.append("files", new File(["video"], video, { type }));
+            const auth = await request(editor);
+            return POST(new NextRequest(auth.url, { method: "POST", headers: { cookie: auth.headers.get("cookie")! }, body: form }));
+        }
+        assert.equal((await create("INVALID", "doc.pdf", "application/pdf")).status, 400);
+        assert.equal((await create("FAIL", "fail.mp4")).status, 502);
+        assert.equal(keys.size, 0);
+        assert.equal((await create("MEDIA")).status, 201);
+        assert.equal((await create("MEDIA")).status, 409);
+        assert.equal(keys.size, 2);
+        const list = await (await GET(await request(editor))).json();
+        const item: Product = list.products.find((p: Product) => p.sku === "MEDIA");
+        assert.deepEqual(item.media.map(m => m.type).sort(), ["IMAGE", "VIDEO"]);
+        assert.ok(item.media.every(m => m.url.startsWith("http://localhost/api/media?id=")));
+        assert.equal((await PUT(await request(editor, { media: item.media.slice(0, 1) }, item.id))).status, 200);
+        const rows = await client.media.findMany({ where: { productId: item.id } });
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].id, new URL(item.media[0].url).searchParams.get("id"));
+        assert.ok(keys.has(rows[0].url));
+        const { GET: getMedia } = await import("../app/api/media/route");
+        const response = await getMedia(new NextRequest(item.media[0].url));
+        assert.equal(response?.headers.get("location"), "https://example.invalid/" + rows[0].url);
+        async function editWithFile(details: object, position?: number) {
+            const auth = await request(editor, {}, item.id);
+            const form = new FormData();
+            form.append("product", JSON.stringify(details));
+            if (position !== undefined) form.append("filePosition", String(position));
+            form.append("files", new File(["video"], "second.mp4", { type: "video/mp4" }));
+            return PUT(new NextRequest(auth.url, { method: "PUT", headers: { cookie: auth.headers.get("cookie")! }, body: form }));
+        }
+        assert.equal((await editWithFile({ sku: "TAKEN" })).status, 409);
+        assert.equal(keys.size, 2);
+        assert.equal((await editWithFile({})).status, 200);
+        const appended = await client.media.findMany({ where: { productId: item.id } });
+        assert.equal(appended.length, 2);
+        assert.ok(appended.some(row => row.id === rows[0].id));
+        async function reloadMedia() {
+            const refreshed = await (await GET(await request(editor))).json();
+            return (refreshed.products as Product[]).find(p => p.id === item.id)!.media;
+        }
+        const reversed = (await reloadMedia()).reverse();
+        assert.equal((await PUT(await request(editor, { media: reversed }, item.id))).status, 200);
+        assert.deepEqual(await reloadMedia(), reversed.map((m, position) => ({ ...m, position })));
+        assert.equal((await editWithFile({ media: reversed }, 1)).status, 200);
+        const mixed = await reloadMedia();
+        assert.equal(mixed.length, 3);
+        assert.equal(mixed[0].url, reversed[0].url);
+        assert.equal(mixed[2].url, reversed[1].url);
+        assert.equal(mixed[1].type, "VIDEO");
+        assert.equal((await editWithFile({ media: [] })).status, 200);
+        const replaced = await client.media.findMany({ where: { productId: item.id } });
+        assert.equal(replaced.length, 1);
+        assert.equal(replaced[0].type, "VIDEO");
+        assert.ok(!appended.some(row => row.id === replaced[0].id));
     });
 
     await t.test("sample seed validates privileges and is repeatable without resetting data", async () => {

@@ -9,6 +9,18 @@ import { Prisma } from "@/app/generated/prisma/client";
 import ProductUpdateRequestSchema from "@/types/dto/ProductUpdateRequest";
 
 
+function mediaUrl(request: NextRequest, id: string) {
+    return new URL("/api/media?id=" + encodeURIComponent(id), request.nextUrl.origin).href;
+}
+
+function productWithMediaUrls<T extends { media: { id: string; location: string; url: string }[] }>(
+    request: NextRequest, product: T
+) {
+    return { ...product, media: product.media.map(item => item.location === "SUPABASE"
+        ? { ...item, url: mediaUrl(request, item.id) }
+        : item) };
+}
+
 //RETREAVE PRODUCTS ----------------------------------------------------------------------
 export async function GET(request : NextRequest){
 
@@ -34,7 +46,7 @@ export async function GET(request : NextRequest){
             skip : (params.pageNumber - 1) * params.pageSize,
             take : params.pageSize,
             include : {
-                media : true
+                media: { orderBy: [{ position: "asc" }, { id: "asc" }] }
             },
             where : {
                 NOT : {
@@ -46,7 +58,7 @@ export async function GET(request : NextRequest){
         return NextResponse.json(
             {
                 message : "Products fetched successfully",
-                products : products,
+                products : products.map(product => productWithMediaUrls(request, product)),
                 pagination : {
                     pageNumber : params.pageNumber,
                     pageSize : params.pageSize,
@@ -70,7 +82,7 @@ export async function GET(request : NextRequest){
             skip : (params.pageNumber - 1) * params.pageSize,
             take : params.pageSize,
             include : {
-                media : true
+                media: { orderBy: [{ position: "asc" }, { id: "asc" }] }
             },
             where : {
                 status : ProductStatus.ACTIVE
@@ -80,7 +92,7 @@ export async function GET(request : NextRequest){
         return NextResponse.json(
             {
                 message : "Products fetched successfully",
-                products : products,
+                products : products.map(product => productWithMediaUrls(request, product)),
                 pagination : {
                     pageNumber : params.pageNumber,
                     pageSize : params.pageSize,
@@ -95,6 +107,52 @@ export async function GET(request : NextRequest){
 
 
 
+async function readProductRequest(request: NextRequest) {
+    if (!request.headers.get("content-type")?.startsWith("multipart/form-data")) {
+        return { body: await request.json(), files: [], positions: [] };
+    }
+    const form = await request.formData();
+    const body = JSON.parse(z.string().parse(form.get("product")));
+    const files = z.array(z.instanceof(File)).refine(items =>
+        items.every(file => file.size > 0 && /^(image|video)\//.test(file.type)) &&
+        items.reduce((sum, file) => sum + file.size, 0) <= 50 * 1024 * 1024,
+        "Select images and videos up to 50 MB in total."
+    ).parse(form.getAll("files"));
+    const positions = z.array(z.coerce.number().int().nonnegative()).parse(form.getAll("filePosition"));
+    return { body, files, positions };
+}
+
+function mediaPositions(count: number, files: File[], positions: number[]) {
+    const total = count + files.length;
+    const uploads = positions.length ? positions : files.map((_, i) => count + i);
+    const taken = new Set(uploads);
+    if (uploads.length !== files.length || taken.size !== files.length || uploads.some(p => p >= total)) {
+        throw new SyntaxError("Invalid file positions");
+    }
+    const saved = Array.from({ length: total }, (_, i) => i).filter(i => !taken.has(i));
+    return { uploads, saved };
+}
+async function uploadProductFiles(files: File[], uploaded: string[]) {
+    const records: Prisma.MediaCreateWithoutProductInput[] = [];
+    if (!files.length) return records;
+    const { uploadObject } = await import("@/utils/fileHandling");
+    for (const file of files) {
+        const record = await uploadObject(file);
+        uploaded.push(record.url);
+        records.push(record);
+    }
+    return records;
+}
+
+async function handleUploadFailure(error: unknown, uploaded: string[]) {
+    if (uploaded.length) {
+        const { removeUploads } = await import("@/utils/fileHandling");
+        await removeUploads(uploaded);
+    }
+    if (error instanceof Error && error.name === "FileUploadError") {
+        return NextResponse.json({ message: error.message }, { status: 502 });
+    }
+}
 // CREATE PRODUCT ----------------------------------------------------------------------
 
 export async function POST(request : NextRequest){
@@ -104,44 +162,26 @@ export async function POST(request : NextRequest){
     if(hasPrivilege){
 
 
-        try{
-
-            const body = await request.json()
-
-            const parsedBody = ProductCreationRequestSchema.parse(body)
-
-            await prisma.product.create(
-                {
-                    data : {
-                        sku : parsedBody.sku,
-                        name : parsedBody.name,
-                        altNames : parsedBody.altNames,
-                        description : parsedBody.description,
-                        stock : parsedBody.stock,
-                        status : parsedBody.status,
-                        price : parsedBody.price,
-                        compareAt : parsedBody.compareAt,
-                        brand : parsedBody.brand,
-                        model : parsedBody.model,
-                        media : {
-                            create : parsedBody.media
-                        }
-                    }
-                }
-            )
-
-            return NextResponse.json(
-                {
-                    message : "Product created successfully"
-                },
-                {
-                    status : 201
-                }
-            )
-
-            
-        }catch(error){
-
+        const uploaded: string[] = [];
+        try {
+            const { body, files, positions } = await readProductRequest(request);
+            const { media, ...details } = ProductCreationRequestSchema.parse(body);
+            const order = mediaPositions(media.length, files, positions);
+            const records = [
+                ...media.map((item, i) => ({ ...item, position: order.saved[i] })),
+                ...(await uploadProductFiles(files, uploaded)).map((item, i) => ({ ...item, position: order.uploads[i] })),
+            ];
+            await prisma.product.create({ data: { ...details, media: { create: records } } });
+            return NextResponse.json({ message: "Product created successfully" }, { status: 201 });
+        } catch (error) {
+            const failure = await handleUploadFailure(error, uploaded);
+            if (failure) return failure;
+            if (error instanceof SyntaxError || error instanceof TypeError) {
+                return NextResponse.json({ message: "Invalid product or upload data" }, { status: 400 });
+            }
+            if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+                return NextResponse.json({ message: "Product SKU already exists" }, { status: 409 });
+            }
             if(error instanceof z.ZodError){
 
                 return NextResponse.json(
@@ -250,13 +290,12 @@ export async function PUT(request : NextRequest){
         return NextResponse.json({message : "Product id is required"} , {status : 400})
     }
 
-    try{
-
-        const body = await request.json()
-
-        const  parsedBody = ProductUpdateRequestSchema.parse(body)
-
+    const uploaded: string[] = [];
+    try {
+        const { body, files, positions } = await readProductRequest(request);
+        const parsedBody = ProductUpdateRequestSchema.parse(body);
         const existingProduct = await prisma.product.findUnique({
+            include: { media: true },
             where : {
                 id : id
             }
@@ -273,16 +312,37 @@ export async function PUT(request : NextRequest){
         // Undefined fields are left untouched. Nested media replacement is atomic,
         // including an empty array, and null explicitly clears nullable columns.
         const { media, ...details } = parsedBody;
+        const order = mediaPositions(media?.length ?? existingProduct.media.length, files, positions);
+        const retained: { where: { id: string }; data: { position: number } }[] = [];
+        const additions: Prisma.MediaCreateWithoutProductInput[] = [];
+        const available = new Set(existingProduct.media);
+        media?.forEach((entry, index) => {
+            const position = order.saved[index];
+            const match = [...available].find(item => item.type === entry.type &&
+                entry.url === (item.location === "SUPABASE" ? mediaUrl(request, item.id) : item.url));
+            if (match) {
+                available.delete(match);
+                retained.push({ where: { id: match.id }, data: { position } });
+            } else {
+                additions.push({ ...entry, position });
+            }
+        });
+        const newMedia = await uploadProductFiles(files, uploaded);
+        const appendAt = existingProduct.media.reduce((next, item) => Math.max(next, item.position + 1), 0);
+        newMedia.forEach((item, i) => additions.push({
+            ...item, position: media === undefined ? appendAt + i : order.uploads[i],
+        }));
         await prisma.product.update({
             where: { id },
             data: {
                 ...details,
-                ...(media !== undefined ? {
-                    media: { deleteMany: {}, create: media },
-                } : {}),
+                media: {
+                    deleteMany: media === undefined ? undefined : { id: { in: [...available].map(item => item.id) } },
+                    update: retained,
+                    create: additions,
+                },
             },
         });
-
         return NextResponse.json(
             {
                 message : "Product updated successfully"
@@ -294,6 +354,8 @@ export async function PUT(request : NextRequest){
 
     }catch(error){
 
+        const failure = await handleUploadFailure(error, uploaded);
+        if (failure) return failure;
         if(error instanceof z.ZodError){
             return NextResponse.json(
                 {
@@ -331,6 +393,3 @@ export async function PUT(request : NextRequest){
     }
 
 }
-
-
-

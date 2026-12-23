@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { applyMigrations } from "./helpers/migrations";
 import { randomUUID } from "node:crypto";
 import { PGlite } from "@electric-sql/pglite";
 import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
@@ -20,15 +20,7 @@ test("appointment backend against isolated PostgreSQL", { timeout: 120000 }, asy
     const client = new PrismaClient({ adapter: new PrismaPg({ connectionString: `postgresql://postgres:postgres@${server.getServerConn()}/postgres`, max: 1 }) });
     (globalThis as unknown as { prisma: PrismaClient }).prisma = client;
     t.after(async () => { await client.$disconnect(); await server.stop(); await db.close(); t.mock.timers.reset(); });
-    // Existing User table shape; the new migration itself is executed below.
-    await db.exec(`CREATE TABLE "User" (
-        "id" TEXT PRIMARY KEY, "email" TEXT UNIQUE NOT NULL, "phone" TEXT UNIQUE,
-        "firstName" TEXT NOT NULL, "lastName" TEXT NOT NULL, "password" TEXT NOT NULL,
-        "role" TEXT NOT NULL DEFAULT 'CUSTOMER', "status" TEXT NOT NULL DEFAULT 'ACTIVE',
-        "createdAt" TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, "lastLogin" TIMESTAMP,
-        "privileges" TEXT[] DEFAULT '{}', "profileImage" TEXT NOT NULL DEFAULT '/images/default-profile.png'
-    )`);
-    await db.exec(await readFile("prisma/migrations/20261013000000_appointment_management/migration.sql", "utf8"));
+    await applyMigrations(db);
     const appointments = await import("../lib/appointments/appointments");
     const management = await import("../lib/appointments/management");
     const catalog = await import("../lib/appointments/catalog");
@@ -38,6 +30,114 @@ test("appointment backend against isolated PostgreSQL", { timeout: 120000 }, asy
     const weekly = Array.from({ length: 7 }, (_, weekday) => ({ weekday, startMinute: 0, endMinute: 1440 }));
     await client.schedule.create({ data: { key: "business", weekly, exceptions: [] } });
     const manager = await client.user.create({ data: { email: `${randomUUID()}@example.com`, firstName: "Manager", lastName: "Test", password: "unused", privileges: ["services:add", "services:edit", "services:read:all", "scheduling:manage", "consultations:record", "appointments:read:all", "appointments:edit:all", "appointments:assign"] } });
+    await t.test("admin service form creates categories, variants and media together", async t => {
+        const { POST, GET } = await import("../app/api/services/route");
+        process.env.NEXT_PUBLIC_SUPABASE_URL = "https://example.invalid";
+        process.env.SUPABASE_SECRET_KEY = "test-only";
+        const { supabase } = await import("../utils/fileHandling");
+        const objects = new Set<string>();
+        t.mock.method(supabase.storage, "from", () => ({
+            upload: async (key: string) => {
+                objects.add(key);
+                return { error: null };
+            },
+            remove: async (keys: string[]) => {
+                keys.forEach(key => objects.delete(key));
+                return { error: null };
+            },
+        }));
+        const token = await new SignJWT({ id: manager.id }).setProtectedHeader({ alg: "HS256" })
+            .setExpirationTime("1h").sign(new TextEncoder().encode(process.env.JOSE_SECRET));
+        const headers = { cookie: `login-token=${token}`, origin: "http://localhost:3001" };
+        const url = "http://localhost:3000/api/services";
+        const body = new FormData();
+        body.append("service", JSON.stringify({ name: "Manicure", feeMinor: 125050, durationMinutes: 45,
+            categories: ["NAILS"], variants: [{ name: "Gloss" }], requiresConsultation: true }));
+        body.append("files", new File(["image"], "nails.jpg", { type: "image/jpeg" }));
+        body.append("variantFiles:0", new File(["image"], "gloss.jpg", { type: "image/jpeg" }));
+        assert.equal((await POST(new NextRequest(url, { method: "POST", headers: { ...headers, origin: "https://untrusted.example" }, body }))).status, 403);
+        const response = await POST(new NextRequest(url, { method: "POST", headers, body }));
+        assert.equal(response.status, 201);
+        const result = await GET(new NextRequest(url + "?scope=all&search=Manicure", { headers }));
+        const [service] = (await result.json()).data.services;
+        assert.equal(service.feeMinor, 125050);
+        assert.deepEqual(service.categories, ["NAILS"]);
+        assert.equal(service.variants[0].name, "Gloss");
+        assert.equal(service.media[0].type, "IMAGE");
+        const initialVariantImage = service.variants[0].media[0];
+        assert.equal(initialVariantImage.location, "SUPABASE");
+        assert.ok(initialVariantImage.url.endsWith("-gloss.jpg"));
+        assert.notEqual(initialVariantImage.id, service.media[0].id);
+        assert.equal(await client.media.count({ where: { serviceId: service.id } }), 1);
+        const { PATCH } = await import("../app/api/services/[id]/route");
+        const edit = (origin: string) => PATCH(new NextRequest(url + "/" + service.id, {
+            method: "PATCH", headers: { ...headers, origin },
+            body: JSON.stringify({ name: "Spa manicure", categories: ["NAILS", "MASSAGE"], feeMinor: 150000 }),
+        }), { params: Promise.resolve({ id: service.id }) });
+        assert.equal((await edit("https://untrusted.example")).status, 403);
+        assert.equal((await edit("http://localhost:3001")).status, 200);
+        await client.user.update({ where: { id: manager.id }, data: { privileges: { set: manager.privileges.filter(p => p !== "services:edit") } } });
+        try {
+            assert.equal((await edit("http://localhost:3001")).status, 403);
+        } finally {
+            await client.user.update({ where: { id: manager.id }, data: { privileges: { set: manager.privileges } } });
+        }
+        const updated = await client.service.findUniqueOrThrow({ where: { id: service.id }, include: { variants: true, media: true } });
+        assert.equal(updated.name, "Spa manicure");
+        assert.equal(updated.feeMinor, 150000);
+        assert.deepEqual(updated.categories, ["NAILS", "MASSAGE"]);
+        assert.equal(updated.variants[0].name, "Gloss");
+        assert.equal(updated.media.length, 1);
+        const gloss = updated.variants[0];
+        const patchVariants = (body: unknown) => PATCH(new NextRequest(url + "/" + service.id, {
+            method: "PATCH", headers, body: JSON.stringify(body),
+        }), { params: Promise.resolve({ id: service.id }) });
+        assert.equal((await patchVariants({ variants: [
+            { id: gloss.id, name: "Gloss finish", active: false },
+            { name: "Matte", description: "Matte finish" },
+        ] })).status, 200);
+        const variants = await client.serviceVariant.findMany({ where: { serviceId: service.id }, orderBy: { name: "asc" } });
+        assert.deepEqual(variants.map(({ name, active }) => ({ name, active })), [
+            { name: "Gloss finish", active: false }, { name: "Matte", active: true },
+        ]);
+        assert.equal(variants[0].id, gloss.id);
+        function patchImages(details: unknown, filename: string, type = "image/jpeg") {
+            const form = new FormData();
+            form.append("service", JSON.stringify(details));
+            form.append("variantFiles:0", new File(["data"], filename, { type }));
+            return PATCH(new NextRequest(url + "/" + service.id, {
+                method: "PATCH", headers, body: form,
+            }), { params: Promise.resolve({ id: service.id }) });
+        }
+
+        const replacement = { variants: [{
+            id: gloss.id, name: "Gloss finish", active: false, removeMediaIds: [initialVariantImage.id, service.media[0].id],
+        }] };
+        assert.equal((await patchImages(replacement, "wrong.mp4", "video/mp4")).status, 400);
+        assert.equal((await patchImages(replacement, "gloss-new.jpg")).status, 200);
+        const images = await client.media.findMany({ where: { variantId: gloss.id } });
+        assert.equal(images.length, 1);
+        assert.ok(images[0].url.endsWith("-gloss-new.jpg"));
+        assert.equal(await client.media.count({ where: { serviceId: service.id } }), 1);
+
+        assert.equal((await patchImages({ variants: [{
+            id: gloss.id, name: "Gloss finish", active: false, mediaOrder: [null, images[0].id],
+        }] }, "first.jpg")).status, 200);
+        const ordered = await client.media.findMany({ where: { variantId: gloss.id }, orderBy: { position: "asc" } });
+        assert.ok(ordered[0].url.endsWith("-first.jpg"));
+        assert.equal(ordered[1].id, images[0].id);
+        assert.equal((await patchVariants({ variants: [{
+            id: gloss.id, name: "Gloss finish", active: false, mediaOrder: [ordered[1].id, ordered[0].id],
+        }] })).status, 200);
+        const refreshedOrder = await GET(new NextRequest(url + "?scope=all&search=Spa", { headers }));
+        const [orderedService] = (await refreshedOrder.json()).data.services;
+        assert.deepEqual(orderedService.variants[0].media.map((item: { id: string }) => item.id), [ordered[1].id, ordered[0].id]);
+        const beforeConflict = objects.size;
+        assert.equal((await patchImages({ variants: [{ name: "Matte" }] }, "conflict.jpg")).status, 409);
+        assert.equal(objects.size, beforeConflict);
+        assert.equal((await patchVariants({ name: "Do not save", variants: [{ name: "Matte" }] })).status, 409);
+        assert.equal((await client.service.findUniqueOrThrow({ where: { id: service.id } })).name, "Spa manicure");
+    });
     async function fixture(consultation = false) {
         const customer = await client.user.create({ data: { email: `${randomUUID()}@example.com`, firstName: "Customer", lastName: "Test", password: "unused", privileges: registrationPrivileges } });
         const service = await catalog.createService(manager, { name: "Haircut", description: "", durationMinutes: 60, feeMinor: 250000, currency: "LKR", status: "ACTIVE", listed: true, requiresConsultation: consultation });

@@ -68,7 +68,24 @@ export const serviceSchema = z.object({
     listed: z.boolean().default(true),
     requiresConsultation: z.boolean().default(false),
 }).strict();
-export const serviceUpdateSchema = serviceSchema.partial().strict().refine(v => Object.keys(v).length > 0, "Provide an update");
+const serviceDetailsSchema = serviceSchema.extend({
+    categories: z.array(z.enum(["HAIR", "NAILS", "SKIN", "MASSAGE", "MALE", "FEMALE", "WEDDING"])).optional(),
+});
+export const serviceCreationSchema = serviceDetailsSchema.extend({
+    variants: z.array(variantSchema).optional(),
+});
+export const serviceUpdateSchema = serviceDetailsSchema.partial().extend({
+    variants: z.array(variantSchema.extend({
+        id: idSchema.optional(),
+        removeMediaIds: z.array(idSchema).optional(),
+        mediaOrder: z.array(idSchema.nullable()).optional(),
+    }).refine(variant => !!variant.id || (!variant.removeMediaIds?.length && !variant.mediaOrder), "Only saved variants can reorder or remove saved images")).min(1).optional(),
+}).strict()
+    .refine(value => Object.keys(value).length > 0, "Provide an update")
+    .refine(({ variants }) => {
+        const ids = variants?.flatMap(variant => variant.id ? [variant.id] : []) ?? [];
+        return new Set(ids).size === ids.length;
+    }, { path: ["variants"], message: "Each variant can only be updated once" });
 export const serviceQuerySchema = paginationSchema.extend({
     scope: z.enum(["listed", "all"]).default("listed"),
     search: z.string().trim().max(100).optional(),

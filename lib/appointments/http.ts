@@ -8,7 +8,11 @@ export async function api(request: NextRequest, work: (user: RequestUserType) =>
     try {
         if (!["GET", "HEAD"].includes(request.method)) {
             const origin = request.headers.get("origin");
-            ensure(!origin || origin === request.nextUrl.origin, 403, "Cross-origin mutation rejected");
+            const serviceMutation = (request.method === "POST" && request.nextUrl.pathname === "/api/services")
+                || (request.method === "PATCH" && /^\/api\/services\/[^/]+$/.test(request.nextUrl.pathname));
+            const localServiceForm = serviceMutation
+                && request.nextUrl.origin === "http://localhost:3000" && origin === "http://localhost:3001";
+            ensure(!origin || origin === request.nextUrl.origin || localServiceForm, 403, "Cross-origin mutation rejected");
         }
         const user = await getUser(request);
         ensure(user, 401, "Authentication required");

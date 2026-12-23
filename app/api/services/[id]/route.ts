@@ -1,3 +1,5 @@
+import { readServiceForm, saveServiceUploads } from "@/lib/appointments/service-uploads";
+import { requirePrivilege } from "@/lib/appointments/authorization";
 import { NextRequest } from "next/server";
 import { api, query, type IdContext } from "@/lib/appointments/http";
 import { listServices, updateService } from "@/lib/appointments/catalog";
@@ -8,7 +10,14 @@ export async function GET(request: NextRequest, context: IdContext) {
 }
 
 export async function PATCH(request: NextRequest, context: IdContext) {
-    return api(request, async user => updateService(user, idSchema.parse((await context.params).id), serviceUpdateSchema.parse(await request.json())));
+    return api(request, async user => {
+        requirePrivilege(user, "services:edit");
+        const id = idSchema.parse((await context.params).id);
+        const { body, form } = await readServiceForm(request);
+        const input = serviceUpdateSchema.parse(body);
+        return saveServiceUploads(form, input.variants?.length ?? 0, false, (_, variants) =>
+            updateService(user, id, input, variants));
+    });
 }
 
 export async function DELETE(request: NextRequest, context: IdContext) {
